@@ -3,13 +3,13 @@ pipeline {
   environment {
     AWS_REGION   = 'ap-south-1'
     CLUSTER_NAME = 'pathnex-eks-stages'
-    REGISTRY     = 'ghcr.io/sksohelali267-dev/pathnex-eks-github-actions-multistage'
+    REGISTRY     = 'ghcr.io/sksohelali267-dev/sohel-eks-github-actions-multistage'
     GHCR_CREDS   = credentials('ghcr-creds')
   }
   stages {
     stage('Checkout') {
       steps {
-        git branch: 'main', url: 'https://github.com/sksohelali267-dev/pathnex-eks-github-actions-multistage.git'
+        git branch: 'main', url: 'https://github.com/sksohelali267-dev/sohel-eks-github-actions-multistage.git'
       }
     }
     stage('Unit Tests') {
