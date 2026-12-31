@@ -1,14 +1,39 @@
 pipeline {
     agent any
 
+    options {
+        disableConcurrentBuilds()
+    }
+
     environment {
         REGISTRY     = 'ghcr.io/sksohelali267-dev/pathnex'
+        IMAGE        = 'ghcr.io/sksohelali267-dev/pathnex'
         AWS_REGION   = 'ap-south-1'
         CLUSTER_NAME = 'pathnex-eks-stages'
         TF_BUCKET    = 'sohel-eks-tfstate-2026'
+        KUBECONFIG   = "${WORKSPACE}/.kubeconfig"
+
+        // Variables required by the ci/*.sh scripts
+        EKS_CLUSTER_NAME            = 'pathnex-eks-stages'
+        PATHNEX_NAMESPACE           = 'pathnex'
+        PATHNEX_MONITORING_NAMESPACE = 'pathnex-monitoring'
+        PATHNEX_APP_NODE_PORT       = '30081'
+        PATHNEX_GRAFANA_NODE_PORT   = '30080'
     }
 
     stages {
+
+        stage('Preflight') {
+            steps {
+                sh '''
+                    set -e
+                    for tool in python3 trivy docker terraform aws kubectl helm jq skopeo; do
+                        command -v "$tool" >/dev/null || { echo "Missing tool: $tool"; exit 1; }
+                    done
+                    aws sts get-caller-identity
+                '''
+            }
+        }
 
         stage('Unit Tests') {
             steps {
@@ -20,90 +45,87 @@ pipeline {
 
         stage('Trivy FS Scan') {
             steps {
-                sh '''
-                    trivy fs --exit-code 0 --severity HIGH,CRITICAL .
-                '''
+                sh 'trivy fs --exit-code 0 --severity HIGH,CRITICAL .'
             }
         }
 
         stage('Build & Push Image') {
             steps {
-                dir('pathnex') {
-                    withCredentials([
-                        usernamePassword(
-                            credentialsId: 'GHCR_CREDS',
-                            usernameVariable: 'GHCR_CREDS_USR',
-                            passwordVariable: 'GHCR_CREDS_PSW'
-                        )
-                    ]) {
-                        sh '''
-                            echo "$GHCR_CREDS_PSW" | docker login ghcr.io \
-                                -u "$GHCR_CREDS_USR" --password-stdin
+                withCredentials([usernamePassword(credentialsId: 'GHCR_CREDS',
+                        usernameVariable: 'GHCR_USER', passwordVariable: 'GHCR_TOKEN')]) {
+                    sh '''
+                        set -e
+                        echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USER" --password-stdin
+                        docker build -t "$REGISTRY:$BUILD_NUMBER" pathnex
+                        docker push "$REGISTRY:$BUILD_NUMBER"
+                    '''
+                }
+                script {
+                    env.IMAGE_DIGEST = sh(returnStdout: true, script: '''
+                        docker inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$REGISTRY:$BUILD_NUMBER" |
+                            grep "^$REGISTRY@" | head -n1 | cut -d@ -f2
+                    ''').trim()
+                    echo "Image digest: ${env.IMAGE_DIGEST}"
+                }
+            }
+        }
 
-                            docker build -t "$REGISTRY:$BUILD_NUMBER" .
-                            docker push "$REGISTRY:$BUILD_NUMBER"
-                        '''
+        stage('Terraform') {
+            steps {
+                script {
+                    // Each folder reads resources made by earlier ones,
+                    // so plan and apply one before planning the next.
+                    for (name in ['iam', 'cluster', 'nodes', 'addons', 'access']) {
+                        int status = 0
+                        withEnv(["COMPONENT=${name}"]) {
+                            status = sh(returnStatus: true, script: '''
+                                terraform -chdir="terraform/$COMPONENT" init -reconfigure -input=false -no-color \
+                                    -backend-config="bucket=$TF_BUCKET" \
+                                    -backend-config="key=pathnex-eks/$COMPONENT/terraform.tfstate" \
+                                    -backend-config="region=$AWS_REGION" || exit 1
+                                terraform -chdir="terraform/$COMPONENT" plan -input=false -no-color \
+                                    -lock-timeout=5m -detailed-exitcode -out=tfplan
+                            ''')
+                        }
+                        // plan exit codes: 0 = no changes, 2 = changes, anything else = error
+                        if (status == 0) {
+                            echo "No changes in ${name}, skipping apply."
+                        } else if (status == 2) {
+                            input message: "Review the ${name} plan in Console Output. Apply it?"
+                            withEnv(["COMPONENT=${name}"]) {
+                                sh 'terraform -chdir="terraform/$COMPONENT" apply -input=false -no-color -lock-timeout=5m tfplan'
+                            }
+                        } else {
+                            error "Terraform init/plan failed for ${name}"
+                        }
                     }
                 }
             }
         }
 
-        stage('Terraform Init & Plan') {
-            steps {
-                sh '''
-                    set -e
-                    for name in iam cluster nodes addons access; do
-                        dir="terraform/$name"
-                        echo "=== Planning $dir ==="
-                        terraform -chdir="$dir" init -reconfigure \
-                            -backend-config="bucket=$TF_BUCKET" \
-                            -backend-config="key=pathnex-eks/$name/terraform.tfstate" \
-                            -backend-config="region=$AWS_REGION"
-                        terraform -chdir="$dir" plan -out=tfplan
-                    done
-                '''
-            }
-        }
-
-        stage('Approve Terraform Apply') {
-            steps {
-                input message: 'Review the Terraform plans in Console Output. Approve apply to AWS EKS?'
-            }
-        }
-
-        stage('Terraform Apply') {
-            steps {
-                sh '''
-                    set -e
-                    for name in iam cluster nodes addons access; do
-                        dir="terraform/$name"
-                        echo "=== Applying $dir ==="
-                        terraform -chdir="$dir" apply -auto-approve tfplan
-                    done
-                '''
-            }
-        }
-
         stage('Deploy to EKS') {
             steps {
-                sh '''
-                    set -e
-                    aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
-                    kubectl get nodes
+                withCredentials([usernamePassword(credentialsId: 'GHCR_CREDS',
+                        usernameVariable: 'PATHNEX_REGISTRY_USER', passwordVariable: 'PATHNEX_REGISTRY_TOKEN')]) {
+                    sh '''
+                        set -e
+                        export GITHUB_SHA="$GIT_COMMIT"
+                        aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+                        kubectl wait --for=condition=Ready nodes --all --timeout=5m
 
-                    chmod +x ci/*.sh
-                    ./ci/deploy-application.sh
-                    ./ci/deploy-prometheus.sh
-                    ./ci/deploy-grafana.sh
-                    ./ci/expose-application.sh
-                    ./ci/expose-grafana.sh
-                '''
+                        bash ci/deploy-application.sh
+                        bash ci/deploy-prometheus.sh
+                        bash ci/deploy-grafana.sh
+                        bash ci/expose-application.sh
+                        bash ci/expose-grafana.sh
+                    '''
+                }
             }
         }
 
         stage('Smoke Tests') {
             steps {
-                sh './ci/smoke.sh'
+                sh 'bash ci/smoke.sh'
             }
         }
     }
