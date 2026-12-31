@@ -1,9 +1,10 @@
-
 pipeline {
     agent any
 
     environment {
         REGISTRY = 'ghcr.io/sksohelali267-dev/pathnex'
+        AWS_REGION = 'ap-south-1'
+        CLUSTER_NAME = 'pathnex-eks-stages'
     }
 
     stages {
@@ -43,6 +44,60 @@ pipeline {
                         '''
                     }
                 }
+            }
+        }
+
+        stage('Terraform Init & Plan') {
+            steps {
+                sh '''
+                    set -e
+                    for dir in terraform/*/; do
+                        echo "=== Planning $dir ==="
+                        terraform -chdir="$dir" init
+                        terraform -chdir="$dir" plan -out=tfplan
+                    done
+                '''
+            }
+        }
+
+        stage('Approve Terraform Apply') {
+            steps {
+                input message: 'Review the Terraform plans in Console Output. Approve apply to AWS EKS?'
+            }
+        }
+
+        stage('Terraform Apply') {
+            steps {
+                sh '''
+                    set -e
+                    for dir in terraform/*/; do
+                        echo "=== Applying $dir ==="
+                        terraform -chdir="$dir" apply -auto-approve tfplan
+                    done
+                '''
+            }
+        }
+
+        stage('Deploy to EKS') {
+            steps {
+                sh '''
+                    set -e
+                    aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME"
+                    kubectl get nodes
+
+                    chmod +x ci/*.sh
+                    ./ci/deploy-application.sh
+                    ./ci/deploy-prometheus.sh
+                    ./ci/deploy-grafana.sh
+                    ./ci/expose-application.sh
+                    ./ci/expose-grafana.sh
+                '''
+            }
+        }
+
+        stage('Smoke Tests') {
+            steps {
+                sh './ci/smoke.sh'
             }
         }
     }
