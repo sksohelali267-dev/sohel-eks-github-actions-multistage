@@ -1,55 +1,25 @@
-pipeline {
-  agent any
-  environment {
-    AWS_REGION   = 'ap-south-1'
-    CLUSTER_NAME = 'pathnex-eks-stages'
-    REGISTRY     = 'ghcr.io/sksohelali267-dev/sohel-eks-github-actions-multistage'
-    GHCR_CREDS   = credentials('ghcr-creds')
+stage('Unit Tests') {
+  steps {
+    dir('pathnex') {
+      sh 'python3 -m unittest test_server.py'
+    }
   }
-  stages {
-    stage('Checkout') {
-      steps {
-        git branch: 'main', url: 'https://github.com/sksohelali267-dev/sohel-eks-github-actions-multistage.git'
-      }
-    }
-    stage('Unit Tests') {
-      steps {
-        sh 'python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt && pytest'
-      }
-    }
-    stage('Trivy FS Scan') {
-      steps {
-        sh 'trivy fs --exit-code 0 --severity HIGH,CRITICAL .'
-      }
-    }
-    stage('Build & Push Image') {
-      steps {
-        sh '''
-          echo "$GHCR_CREDS_PSW" | docker login ghcr.io -u "$GHCR_CREDS_USR" --password-stdin
-          docker build -t $REGISTRY:$BUILD_NUMBER .
-          docker push $REGISTRY:$BUILD_NUMBER
-        '''
-      }
-    }
-    stage('Terraform Plan & Approve') {
-      steps {
-        sh 'terraform init && terraform plan -out=tfplan'
-        input message: 'Approve Terraform apply to AWS EKS?'
-      }
-    }
-    stage('Terraform Apply') {
-      steps {
-        sh 'terraform apply -auto-approve tfplan'
-      }
-    }
-    stage('Deploy to EKS') {
-      steps {
-        sh '''
-          aws eks update-kubeconfig --region $AWS_REGION --name $CLUSTER_NAME
-          kubectl get nodes
-          # Add your helm upgrade / kubectl apply commands here
-        '''
-      }
+}
+
+stage('Trivy FS Scan') {
+  steps {
+    sh 'trivy fs --exit-code 0 --severity HIGH,CRITICAL .'
+  }
+}
+
+stage('Build & Push Image') {
+  steps {
+    dir('pathnex') {
+      sh '''
+        echo "$GHCR_CREDS_PSW" | docker login ghcr.io -u "$GHCR_CREDS_USR" --password-stdin
+        docker build -t $REGISTRY:$BUILD_NUMBER .
+        docker push $REGISTRY:$BUILD_NUMBER
+      '''
     }
   }
 }
