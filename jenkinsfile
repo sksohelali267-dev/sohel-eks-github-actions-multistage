@@ -2,9 +2,10 @@ pipeline {
     agent any
 
     environment {
-        REGISTRY = 'ghcr.io/sksohelali267-dev/pathnex'
-        AWS_REGION = 'ap-south-1'
+        REGISTRY     = 'ghcr.io/sksohelali267-dev/pathnex'
+        AWS_REGION   = 'ap-south-1'
         CLUSTER_NAME = 'pathnex-eks-stages'
+        TF_BUCKET    = 'sohel-eks-tfstate-2026'
     }
 
     stages {
@@ -51,9 +52,13 @@ pipeline {
             steps {
                 sh '''
                     set -e
-                    for dir in terraform/*/; do
+                    for name in iam cluster nodes addons access; do
+                        dir="terraform/$name"
                         echo "=== Planning $dir ==="
-                        terraform -chdir="$dir" init
+                        terraform -chdir="$dir" init -reconfigure \
+                            -backend-config="bucket=$TF_BUCKET" \
+                            -backend-config="key=pathnex-eks/$name/terraform.tfstate" \
+                            -backend-config="region=$AWS_REGION"
                         terraform -chdir="$dir" plan -out=tfplan
                     done
                 '''
@@ -70,7 +75,8 @@ pipeline {
             steps {
                 sh '''
                     set -e
-                    for dir in terraform/*/; do
+                    for name in iam cluster nodes addons access; do
+                        dir="terraform/$name"
                         echo "=== Applying $dir ==="
                         terraform -chdir="$dir" apply -auto-approve tfplan
                     done
