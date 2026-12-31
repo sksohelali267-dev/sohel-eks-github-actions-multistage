@@ -1,25 +1,49 @@
-stage('Unit Tests') {
-  steps {
-    dir('pathnex') {
-      sh 'python3 -m unittest test_server.py'
-    }
-  }
-}
 
-stage('Trivy FS Scan') {
-  steps {
-    sh 'trivy fs --exit-code 0 --severity HIGH,CRITICAL .'
-  }
-}
+pipeline {
+    agent any
 
-stage('Build & Push Image') {
-  steps {
-    dir('pathnex') {
-      sh '''
-        echo "$GHCR_CREDS_PSW" | docker login ghcr.io -u "$GHCR_CREDS_USR" --password-stdin
-        docker build -t $REGISTRY:$BUILD_NUMBER .
-        docker push $REGISTRY:$BUILD_NUMBER
-      '''
+    environment {
+        REGISTRY = 'ghcr.io/sksohelali267-dev/pathnex'
     }
-  }
+
+    stages {
+
+        stage('Unit Tests') {
+            steps {
+                dir('pathnex') {
+                    sh 'python3 -m unittest test_server.py'
+                }
+            }
+        }
+
+        stage('Trivy FS Scan') {
+            steps {
+                sh '''
+                    trivy fs --exit-code 0 --severity HIGH,CRITICAL .
+                '''
+            }
+        }
+
+        stage('Build & Push Image') {
+            steps {
+                dir('pathnex') {
+                    withCredentials([
+                        usernamePassword(
+                            credentialsId: 'GHCR_CREDS',
+                            usernameVariable: 'GHCR_CREDS_USR',
+                            passwordVariable: 'GHCR_CREDS_PSW'
+                        )
+                    ]) {
+                        sh '''
+                            echo "$GHCR_CREDS_PSW" | docker login ghcr.io \
+                                -u "$GHCR_CREDS_USR" --password-stdin
+
+                            docker build -t "$REGISTRY:$BUILD_NUMBER" .
+                            docker push "$REGISTRY:$BUILD_NUMBER"
+                        '''
+                    }
+                }
+            }
+        }
+    }
 }
