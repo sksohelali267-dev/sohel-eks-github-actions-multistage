@@ -1,0 +1,91 @@
+pipeline {
+  agent any
+
+  parameters {
+    booleanParam(
+      name: 'CONFIRM_DESTROY',
+      defaultValue: false,
+      description: 'Check this box to confirm destroying all EKS resources, monitoring, and Terraform modules.'
+    )
+  }
+
+  environment {
+    AWS_REGION   = 'ap-south-1'
+    CLUSTER_NAME = 'pathnex-eks-stages'
+    TF_BUCKET    = 'sohel-eks-tfstate-2026'
+    KUBECONFIG   = "${WORKSPACE}/.kubeconfig"
+  }
+
+  stages {
+    stage('Validate Confirmation') {
+      steps {
+        script {
+          if (!params.CONFIRM_DESTROY) {
+            error('Destroy aborted: CONFIRM_DESTROY was not checked.')
+          }
+        }
+      }
+    }
+
+    stage('Cleanup Kubernetes & Helm Releases') {
+      steps {
+        sh '''
+          set +e
+          if aws eks describe-cluster --region "$AWS_REGION" --name "$CLUSTER_NAME" >/dev/null 2>&1; then
+            echo "Cluster exists. Connecting with kubectl..."
+            aws eks update-kubeconfig --region "$AWS_REGION" --name "$CLUSTER_NAME" --kubeconfig "$KUBECONFIG"
+
+            echo "Uninstalling Helm releases (if present)..."
+            helm uninstall grafana -n pathnex-monitoring 2>/dev/null || true
+            helm uninstall prometheus -n pathnex-monitoring 2>/dev/null || true
+
+            echo "Deleting namespaces..."
+            kubectl delete namespace pathnex-monitoring --ignore-not-found --timeout=120s || true
+            kubectl delete namespace pathnex --ignore-not-found --timeout=120s || true
+          else
+            echo "Cluster $CLUSTER_NAME not found, skipping Kubernetes cleanup."
+          fi
+        '''
+      }
+    }
+
+    stage('Terraform Destroy (Reverse Order)') {
+      steps {
+        sh '''
+          set -e
+          for name in access addons nodes cluster iam; do
+            echo "=== Destroying terraform/$name ==="
+            terraform -chdir="terraform/$name" init -reconfigure -input=false -no-color \
+              -backend-config="bucket=$TF_BUCKET" \
+              -backend-config="key=pathnex-eks/$name/terraform.tfstate" \
+              -backend-config="region=$AWS_REGION"
+
+            terraform -chdir="terraform/$name" destroy -auto-approve -input=false -no-color -lock-timeout=5m
+          done
+        '''
+      }
+    }
+
+    stage('Verify Cleanup') {
+      steps {
+        sh '''
+          echo "=== Remaining EKS Clusters ==="
+          aws eks list-clusters --region "$AWS_REGION"
+
+          echo "=== Running EC2 Instances ==="
+          aws ec2 describe-instances \
+            --region "$AWS_REGION" \
+            --filters "Name=instance-state-name,Values=running" \
+            --query "Reservations[].Instances[].{ID:InstanceId,Name:Tags[?Key=='Name']|[0].Value,Type:InstanceType}" \
+            --output table
+        '''
+      }
+    }
+  }
+
+  post {
+    always {
+      sh 'rm -f "$KUBECONFIG"'
+    }
+  }
+}
