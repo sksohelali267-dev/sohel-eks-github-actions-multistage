@@ -16,11 +16,18 @@ class ServerTest(unittest.TestCase):
         response = b"".join(call.args[0] for call in connection.sendall.call_args_list)
         headers, body = response.split(b"\r\n\r\n", 1)
         status = int(headers.split()[1])
+        if b"Content-Type: text/html" in headers:
+            return status, body.decode()
         self.assertIn(b"Content-Type: application/json", headers)
         return status, json.loads(body)
 
-    def test_service(self):
+    def test_home_page(self):
         status, body = self.request("/")
+        self.assertEqual(status, 200)
+        self.assertIn("Pathnex Travel", body)
+
+    def test_service(self):
+        status, body = self.request("/api/info")
         self.assertEqual(status, 200)
         self.assertEqual(body["service"], "pathnex")
 
